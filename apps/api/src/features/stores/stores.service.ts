@@ -577,7 +577,7 @@ export class StoresService {
 
   private async marketplaceVersion() {
     const version = await this.cache.get<string>(this.marketplaceVersionKey());
-    return version || '1';
+    return version || '0';
   }
 
   private async bumpMarketplaceVersion() {

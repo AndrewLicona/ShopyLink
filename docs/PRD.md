@@ -265,7 +265,7 @@ shopylink/
                           └────────────────────────┘
 ```
 
-- 4 servicios en Compose: `web`, `api`, `redis`, `nginx`. Volumen persistente para Redis (`AOF`).
+- 4 servicios en Compose: `web`, `api`, `redis`, `nginx`. Redis usa caché en memoria y comparte una red interna con `api`.
 - Despliegue automático desde `main` (push a GitHub → Dokploy).
 - Variables de entorno inyectadas en build (`NEXT_PUBLIC_*`) y en runtime (`DATABASE_URL`, `JWT_SECRET`, `REDIS_URL`).
 

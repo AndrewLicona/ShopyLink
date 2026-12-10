@@ -91,24 +91,67 @@ services:
       start_period: 60s
     networks:
       - shopynet
+      - cache_net
 
   redis:
     image: redis:7-alpine
     restart: always
-    command: redis-server --appendonly yes
-    volumes:
-      - redis_data:/data
+    user: redis
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /data:ro,noexec,nosuid,nodev
+    command:
+      - redis-server
+      # La API puede regenerar toda la caché desde Postgres.
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 64mb
+      # Conserva el contador del marketplace, la única clave sin TTL.
+      - --maxmemory-policy
+      - volatile-lru
+      - --maxclients
+      - "64"
+      # Solo la API comparte cache_net. La ACL limita los comandos de ese cliente.
+      - --protected-mode
+      - "no"
+      - --user
+      - default
+      - "on"
+      - nopass
+      - "~*"
+      - -@all
+      - +get
+      - +set
+      - +del
+      - +incr
+      - +select
+      - +ping
+      - +info
     deploy:
       resources:
         limits:
-          memory: 512M
+          cpus: "0.50"
+          memory: 192M
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 ping | grep -qx PONG"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
         max-file: "3"
     networks:
-      - shopynet
+      - cache_net
 
   nginx:
     image: shopylink-nginx:latest
@@ -132,6 +175,6 @@ services:
 networks:
   shopynet:
     driver: bridge
-
-volumes:
-  redis_data:
+  cache_net:
+    driver: bridge
+    internal: true

@@ -2,7 +2,9 @@ import { Global, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import * as net from 'node:net';
 import { URL } from 'node:url';
 
-type RedisReply = string | number | null | RedisReply[];
+class RedisCommandError extends Error {}
+
+type RedisReply = string | number | null | RedisCommandError | RedisReply[];
 
 type PendingRequest = {
   resolve: (value: RedisReply) => void;
@@ -15,6 +17,14 @@ type ParsedUrl = {
   password?: string;
   db: number;
 };
+
+const SOCKET_TIMEOUT_MS = 1_000;
+const RECONNECT_DELAY_MS = 5_000;
+const MAX_PENDING_INVALIDATIONS = 512;
+const MAX_MEMORY_ENTRIES = 512;
+const MAX_MEMORY_BYTES = 8 * 1024 * 1024;
+
+type MemoryEntry = { value: string; expiresAt?: number; bytes: number };
 
 function parseRedisUrl(): ParsedUrl {
   const rawUrl =
@@ -61,7 +71,7 @@ function parseReply(buffer: Buffer, start = 0): { value: RedisReply; next: numbe
     if (!line) return null;
 
     if (type === '-') {
-      throw new Error(line.line);
+      return { value: new RedisCommandError(line.line), next: line.next };
     }
 
     if (type === ':') {
@@ -125,58 +135,89 @@ export class RedisService implements OnModuleDestroy {
   private readonly logger = new Logger(RedisService.name);
   private readonly parsedUrl = parseRedisUrl();
   private socket: net.Socket | null = null;
-  private connectPromise: Promise<void> | null = null;
+  private connectPromise: Promise<net.Socket> | null = null;
   private readonly pending: PendingRequest[] = [];
   private buffer = Buffer.alloc(0);
-  private readonly memoryFallback = new Map<string, { value: string; expiresAt?: number }>();
-  private fallbackMode = !process.env.REDIS_URL && !process.env.REDIS_CONNECTION_STRING;
-  private warnedFallback = false;
+  private readonly memoryFallback = new Map<string, MemoryEntry>();
+  private memoryBytes = 0;
+  private readonly redisConfigured = Boolean(
+    process.env.REDIS_URL || process.env.REDIS_CONNECTION_STRING,
+  );
+  private retryAt = 0;
+  private readonly invalidations: Array<Array<string | number>> = [];
 
-  async onModuleDestroy() {
+  onModuleDestroy() {
+    this.retryAt = Infinity;
     if (this.socket) {
-      this.socket.destroy();
-      this.socket = null;
+      this.disconnect(this.socket, new Error('Redis client is shutting down'));
     }
   }
 
-  private async connect(): Promise<void> {
-    if (this.fallbackMode) return;
-    if (this.socket?.destroyed === false) return;
-    if (!this.connectPromise) {
-      this.connectPromise = new Promise<void>((resolve, reject) => {
-        const socket = net.createConnection({
-          host: this.parsedUrl.host,
-          port: this.parsedUrl.port,
-        });
+  private async connect(): Promise<net.Socket> {
+    if (this.connectPromise) return this.connectPromise;
+    if (this.socket?.destroyed === false) return this.socket;
+    const socket = net.createConnection({
+      host: this.parsedUrl.host,
+      port: this.parsedUrl.port,
+    });
+    this.socket = socket;
+    socket.setNoDelay(true);
+    socket.setTimeout(SOCKET_TIMEOUT_MS);
+    socket.on('timeout', () => {
+      this.disconnect(socket, new Error('Redis connection timed out'));
+    });
+    socket.on('data', (chunk) => {
+      if (this.socket !== socket) return;
+      try {
+        this.handleData(chunk);
+      } catch (error) {
+        this.disconnect(socket, error as Error);
+      }
+    });
+    socket.on('error', (error) => this.disconnect(socket, error));
+    socket.on('end', () =>
+      this.disconnect(socket, new Error('Redis closed the connection')),
+    );
 
-        socket.setNoDelay(true);
-        socket.on('connect', () => {
-          this.socket = socket;
-          this.buffer = Buffer.alloc(0);
-          resolve();
-        });
-        socket.on('data', (chunk) => this.handleData(chunk));
-        socket.on('error', (error) => {
-          this.handleSocketError(error);
-          reject(error);
-        });
-        socket.on('close', () => {
-          this.socket = null;
-        });
-      }).finally(() => {
+    this.connectPromise = new Promise<void>((resolve, reject) => {
+      socket.once('connect', () => {
+        socket.setTimeout(0);
+        resolve();
+      });
+      socket.once('close', () => {
+        const error = new Error('Redis socket closed');
+        this.disconnect(socket, error);
+        reject(error);
+      });
+    })
+      .then(async () => {
+        if (this.parsedUrl.password) {
+          await this.send(socket, ['AUTH', this.parsedUrl.password]);
+        }
+        if (Number.isFinite(this.parsedUrl.db) && this.parsedUrl.db > 0) {
+          await this.send(socket, ['SELECT', this.parsedUrl.db]);
+        }
+        // Apply missed invalidations before reading keys written before the outage.
+        while (this.invalidations.length > 0) {
+          await this.send(socket, this.invalidations[0]);
+          this.invalidations.shift();
+        }
+        if (this.retryAt !== Infinity) {
+          this.retryAt = 0;
+          this.memoryFallback.clear();
+          this.memoryBytes = 0;
+        }
+        return socket;
+      })
+      .catch((error) => {
+        this.disconnect(socket, error);
+        throw error;
+      })
+      .finally(() => {
         this.connectPromise = null;
       });
-    }
 
-    await this.connectPromise;
-
-    if (this.parsedUrl.password) {
-      await this.exec(['AUTH', this.parsedUrl.password]);
-    }
-
-    if (Number.isFinite(this.parsedUrl.db) && this.parsedUrl.db > 0) {
-      await this.exec(['SELECT', this.parsedUrl.db]);
-    }
+    return this.connectPromise;
   }
 
   private handleData(chunk: Buffer) {
@@ -188,43 +229,117 @@ export class RedisService implements OnModuleDestroy {
 
       this.buffer = this.buffer.subarray(parsed.next);
       const request = this.pending.shift();
-      request?.resolve(parsed.value);
+      if (parsed.value instanceof RedisCommandError) {
+        request?.reject(parsed.value);
+      } else {
+        request?.resolve(parsed.value);
+      }
     }
   }
 
-  private handleSocketError(error: Error) {
+  private disconnect(socket: net.Socket, error: Error) {
+    if (this.socket !== socket) return;
+    this.socket = null;
+    this.buffer = Buffer.alloc(0);
+    socket.destroy();
     while (this.pending.length > 0) {
       this.pending.shift()?.reject(error);
     }
   }
 
+  private send(socket: net.Socket, args: Array<string | number>): Promise<RedisReply> {
+    return new Promise((resolve, reject) => {
+      if (socket.destroyed) {
+        reject(new Error('Redis socket is not connected'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        this.disconnect(socket, new Error('Redis command timed out'));
+      }, SOCKET_TIMEOUT_MS);
+      this.pending.push({
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+      socket.write(encodeCommand(args));
+    });
+  }
+
   private async exec(args: Array<string | number>): Promise<RedisReply> {
-    if (this.fallbackMode) {
-      return this.execInMemory(args);
+    if (!this.redisConfigured) return this.execInMemory(args);
+
+    if (Date.now() >= this.retryAt) {
+      try {
+        const socket = await this.connect();
+        return await this.send(socket, args);
+      } catch (error) {
+        if (
+          args[0] === 'SET' &&
+          error instanceof RedisCommandError &&
+          error.message.startsWith('OOM ')
+        ) {
+          return null;
+        }
+        if (this.retryAt === 0) {
+          this.logger.warn('Redis is unavailable. Using the in-memory cache.');
+        }
+        if (this.retryAt !== Infinity) {
+          this.retryAt = Date.now() + RECONNECT_DELAY_MS;
+        }
+        if (this.socket) this.disconnect(this.socket, error as Error);
+      }
     }
 
-    try {
-      await this.connect();
-
-      return await new Promise<RedisReply>((resolve, reject) => {
-        if (!this.socket || this.socket.destroyed) {
-          reject(new Error('Redis socket is not connected'));
-          return;
-        }
-
-        this.pending.push({ resolve, reject });
-        this.socket.write(encodeCommand(args));
-      });
-    } catch (error) {
-      this.fallbackMode = true;
-      if (!this.warnedFallback) {
+    if (
+      this.retryAt !== Infinity &&
+      (args[0] === 'DEL' || args[0] === 'INCR')
+    ) {
+      if (this.invalidations.length < MAX_PENDING_INVALIDATIONS) {
+        this.invalidations.push(args);
+      } else {
+        this.retryAt = Infinity;
+        this.invalidations.length = 0;
         this.logger.warn(
-          'Redis is unavailable. Falling back to in-memory cache until the connection recovers.',
+          'Too many missed Redis invalidations. Using the in-memory cache until restart.',
         );
-        this.warnedFallback = true;
       }
+    }
 
-      return this.execInMemory(args);
+    return this.execInMemory(args);
+  }
+
+  private deleteMemory(key: string): boolean {
+    const entry = this.memoryFallback.get(key);
+    if (!entry) return false;
+    this.memoryBytes -= entry.bytes;
+    return this.memoryFallback.delete(key);
+  }
+
+  private setMemory(key: string, value: string, expiresAt?: number) {
+    const bytes = 2 * (key.length + value.length);
+    this.deleteMemory(key);
+    if (bytes > MAX_MEMORY_BYTES) return;
+    for (const [oldKey, entry] of this.memoryFallback) {
+      if (
+        this.memoryFallback.size < MAX_MEMORY_ENTRIES &&
+        this.memoryBytes + bytes <= MAX_MEMORY_BYTES
+      ) {
+        break;
+      }
+      // Preserve counters and other non-expiring keys when evicting cached values.
+      if (entry.expiresAt !== undefined) this.deleteMemory(oldKey);
+    }
+    if (
+      this.memoryFallback.size < MAX_MEMORY_ENTRIES &&
+      this.memoryBytes + bytes <= MAX_MEMORY_BYTES
+    ) {
+      this.memoryFallback.set(key, { value, expiresAt, bytes });
+      this.memoryBytes += bytes;
     }
   }
 
@@ -236,37 +351,25 @@ export class RedisService implements OnModuleDestroy {
       const entry = this.memoryFallback.get(String(rest[0]));
       if (!entry) return null;
       if (entry.expiresAt && entry.expiresAt <= Date.now()) {
-        this.memoryFallback.delete(String(rest[0]));
+        this.deleteMemory(String(rest[0]));
         return null;
       }
       return entry.value;
     }
 
-    if (name === 'SET' || name === 'SETEX') {
+    if (name === 'SET') {
       const key = String(rest[0]);
       const value = String(rest[1] ?? '');
-      let ttlSeconds: number | undefined;
-
-      if (name === 'SETEX') {
-        ttlSeconds = Number(rest[1]);
-      } else {
-        const exIndex = rest.findIndex((item) => String(item).toUpperCase() === 'EX');
-        if (exIndex >= 0) {
-          ttlSeconds = Number(rest[exIndex + 1]);
-        }
-      }
-
-      this.memoryFallback.set(key, {
-        value,
-        expiresAt: ttlSeconds ? Date.now() + ttlSeconds * 1000 : undefined,
-      });
+      const ttlSeconds = Number(rest[3]);
+      const expiresAt = ttlSeconds ? Date.now() + ttlSeconds * 1000 : undefined;
+      this.setMemory(key, value, expiresAt);
       return 'OK';
     }
 
     if (name === 'DEL') {
       let removed = 0;
       for (const key of rest) {
-        if (this.memoryFallback.delete(String(key))) {
+        if (this.deleteMemory(String(key))) {
           removed += 1;
         }
       }
@@ -277,21 +380,19 @@ export class RedisService implements OnModuleDestroy {
       const key = String(rest[0]);
       const current = Number(this.execInMemory(['GET', key]) || '0') || 0;
       const next = current + 1;
-      this.memoryFallback.set(key, { value: String(next) });
+      const expiresAt = this.memoryFallback.get(key)?.expiresAt;
+      this.setMemory(key, String(next), expiresAt);
       return next;
     }
 
     if (name === 'PING') {
-      return 'PONG';
+      return null;
     }
 
     throw new Error(`Unsupported in-memory Redis command: ${name}`);
   }
 
   async ping(): Promise<string> {
-    if (this.fallbackMode) {
-      return 'in-memory';
-    }
     try {
       const reply = await this.exec(['PING']);
       return reply === 'PONG' ? 'up' : 'in-memory';
