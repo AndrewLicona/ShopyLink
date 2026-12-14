@@ -13,8 +13,8 @@
  * 5. Al final borra los archivos viejos que quedaron sin referencia en la base.
  *
  * Uso:
- *   npm run images:optimize --workspace=@repo/database -- --dry-run
- *   npm run images:optimize --workspace=@repo/database
+ *   bun run --filter @repo/database images:optimize --dry-run
+ *   bun run --filter @repo/database images:optimize
  *
  * Es un `.mjs` a propósito: se ejecuta con `node` sin paso de compilación, igual
  * que `rotate-encryption-key.mjs`. (El `ts-node` del workspace es la v1, que no

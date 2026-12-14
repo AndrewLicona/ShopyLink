@@ -11,7 +11,7 @@
  *  3. Ademas revisa los .env*.example: si traen un valor que NO es una
  *     plantilla, lo reporta.
  *
- * Uso:  npm run check:secrets
+ * Uso:  bun run check:secrets
  * Salida: 0 si todo bien, 1 si hay fugas (imprime solo rutas, nunca valores).
  */
 import fs from 'node:fs';

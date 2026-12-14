@@ -80,7 +80,7 @@ ShopyLink/
 
 ### Prerrequisitos
 
-- **Node.js 18+** y **npm 9+**
+- **Node.js 22.12+ (rama 22) o 24 LTS** y **Bun 1.4.4**
 - **PostgreSQL 14+** (o cuenta de Supabase)
 - **Git**
 
@@ -94,7 +94,7 @@ cd ShopyLink
 ### 2. Instalar dependencias
 
 ```bash
-npm install
+bun install --frozen-lockfile
 ```
 
 ### 3. Configurar variables de entorno
@@ -110,8 +110,8 @@ NEXT_PUBLIC_SUPABASE_URL="https://your-project.supabase.co"
 NEXT_PUBLIC_SUPABASE_ANON_KEY="your-anon-key"
 
 # API
-API_URL="http://localhost:4000"
-NEXT_PUBLIC_API_URL="http://localhost:4000"
+API_URL="http://localhost:3001/api"
+NEXT_PUBLIC_API_URL="http://localhost:3001/api"
 
 # JWT
 JWT_SECRET="your-super-secret-jwt-key"
@@ -123,42 +123,40 @@ ENCRYPTION_KEY="your-32-char-encryption-key"
 ### 4. Ejecutar migraciones de Prisma
 
 ```bash
-cd packages/database
-npx prisma generate
-npx prisma migrate dev
+bun run --filter @repo/database prisma:generate
+bun run --filter @repo/database prisma migrate dev
 ```
 
 ### 5. Iniciar el proyecto en desarrollo
 
 ```bash
 # Desde la raíz del proyecto
-npm run dev
+bun run dev
 ```
 
 Esto iniciará:
-- **Frontend** en [http://localhost:3000](http://localhost:3000)
-- **Backend** en [http://localhost:4000](http://localhost:4000)
+- **Frontend** en [http://localhost:8191](http://localhost:8191)
+- **Backend** en [http://localhost:3001/api](http://localhost:3001/api)
 
 ## 📝 Scripts Disponibles
 
 ```bash
 # Desarrollo
-npm run dev                    # Inicia frontend y backend
-npm run dev --filter=web       # Solo frontend
-npm run dev --filter=api       # Solo backend
+bun run dev                    # Inicia frontend y backend
+bun run dev --filter=web       # Solo frontend
+bun run dev --filter=api       # Solo backend
 
 # Build
-npm run build                  # Build de todos los proyectos
-npm run build --filter=web     # Build solo del frontend
+bun run build                  # Build de todos los proyectos
+bun run build --filter=web     # Build solo del frontend
 
 # Lint
-npm run lint                   # Ejecuta ESLint en todo el monorepo
+bun run lint                   # Ejecuta ESLint en todo el monorepo
 
 # Database
-cd packages/database
-npx prisma studio              # Abre Prisma Studio
-npx prisma migrate dev         # Crea y aplica migraciones
-npx prisma generate            # Genera el cliente de Prisma
+bun run --filter @repo/database prisma studio       # Abre Prisma Studio
+bun run --filter @repo/database prisma migrate dev  # Crea y aplica migraciones
+bun run --filter @repo/database prisma:generate      # Genera el cliente de Prisma
 ```
 
 ## 🐳 Deployment con Docker

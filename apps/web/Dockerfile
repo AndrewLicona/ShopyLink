@@ -1,44 +1,29 @@
-FROM node:20-alpine AS base
+FROM oven/bun:1.4.4-alpine AS bun
 
-# Configure npm for resilient downloads globally
-RUN npm config set fetch-retries 10 && \
-    npm config set fetch-retry-mintimeout 30000 && \
-    npm config set fetch-retry-maxtimeout 300000 && \
-    npm config set fetch-timeout 600000
+FROM node:22-alpine AS base
 
-# Phase 1: Prune
-FROM base AS pruner
+FROM base AS build-tools
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+
+FROM build-tools AS pruner
 RUN apk add --no-cache libc6-compat
 WORKDIR /app
 COPY . .
-RUN npm install -g turbo
-RUN turbo prune --scope=web --docker
+RUN bun x "turbo@$(node -p 'require("./package.json").devDependencies.turbo')" prune --scope=web --docker
 
-# Phase 2: Install and Build
-FROM base AS builder
+FROM build-tools AS builder
 RUN apk add --no-cache libc6-compat openssl
 WORKDIR /app
+COPY --from=pruner /app/out/json/ ./
+COPY --from=pruner /app/out/bun.lock ./bun.lock
 
-# Build args if needed in future
-# RUN npm install -g prisma@7.2.0 (Removed to avoid WASM module errors)
-
-# Copy lockfile and package.json's of isolated subworkspace
-COPY --from=pruner /app/out/json/ .
-COPY --from=pruner /app/out/package-lock.json ./package-lock.json
-
-# Install dependencies
-# - El cache de npm se monta en /root/.npm: no entra en la imagen y se reusa
-#   entre deploys. Sin esto cada build baja el arbol completo otra vez.
-# - El eco cada 30s mantiene vivo el log: `npm ci` no imprime nada mientras
-#   instala y un build sin salida se ve como colgado (y el watchdog del
-#   orquestador lo corta).
 ENV CI=true
-RUN --mount=type=cache,target=/root/.npm \
-    set -eux; \
+RUN --mount=type=cache,target=/root/.bun/install/cache,sharing=locked \
+    set -eu; \
     ( while :; do echo "[shopylink] instalando dependencias (sigue en curso)..."; sleep 30; done ) & \
     KEEPALIVE=$!; \
-    npm ci --no-audit --no-fund --prefer-offline; \
-    kill "${KEEPALIVE}" 2>/dev/null || true
+    trap 'kill "$KEEPALIVE" 2>/dev/null || true' EXIT; \
+    bun install --frozen-lockfile
 
 # Copy source files and build
 COPY --from=pruner /app/out/full/ .
@@ -55,7 +40,7 @@ ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 ENV NEXT_PUBLIC_FRONTEND_URL=$NEXT_PUBLIC_FRONTEND_URL
 
 # Build web - this generates the standalone server
-RUN npx turbo run build --filter=web... --concurrency=1
+RUN bun run turbo run build --filter=web... --concurrency=1
 
 # La ruta /og/[slug] usa `@vercel/og` para componer la imagen de compartir.
 # Ese modulo se queda como dependencia externa y lee la fuente (.ttf) y los
@@ -98,7 +83,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/apps/web/.next/static ./apps/web/
 
 EXPOSE 8191
 
-ENV PORT 8191
-ENV HOSTNAME "0.0.0.0"
+ENV PORT=8191
+ENV HOSTNAME=0.0.0.0
 
 CMD ["node", "apps/web/server.js"]

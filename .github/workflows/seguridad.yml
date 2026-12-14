@@ -12,8 +12,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: oven-sh/setup-bun@v2
+
       - name: Instalar dependencias
-        run: npm ci --ignore-scripts || npm install --ignore-scripts
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Revisar que no haya secretos reales en el repositorio
-        run: npm run check:secrets
+        run: bun run check:secrets

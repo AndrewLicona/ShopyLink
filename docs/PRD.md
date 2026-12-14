@@ -208,7 +208,7 @@ Prisma sobre PostgreSQL (Supabase). 11 modelos, 4 enums.
 
 | Capa | Tecnología | Versión |
 |---|---|---|
-| Monorepo | Turborepo + npm workspaces | 2.7 / 11.7 |
+| Monorepo | Turborepo + Bun workspaces | 2.10 / 1.4 |
 | Frontend | Next.js (App Router) + React | 15.1.6 / 19.2 |
 | Lenguaje | TypeScript | 5.9 |
 | Estilos | Tailwind CSS v4 + variables CSS de tema | 4.1 |

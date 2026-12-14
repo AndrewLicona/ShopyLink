@@ -1,10 +1,9 @@
 # Stack de ShopyLink.
 #
 # NOTA PARA EL DEPLOY: este archivo se despliega con
-# `docker compose up -d --build --remove-orphans`, que construye las tres
-# imagenes EN PARALELO. Cada una instala dependencias, asi que en un servidor
-# con RAM justa los tres `npm ci` compiten y el build se queda sin memoria o
-# sin salida en el log y Dokploy lo corta.
+# `docker compose up -d --build --remove-orphans`, que construye las imagenes
+# EN PARALELO. La web y la API instalan dependencias con Bun. En un servidor
+# con poca RAM, los builds pueden agotar la memoria del servidor.
 #
 # Para que las imagenes se construyan de una en una, agrega esta variable al
 # entorno de la aplicacion en Dokploy (panel -> Environment):

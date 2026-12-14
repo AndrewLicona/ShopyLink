@@ -22,7 +22,7 @@
     "jspdf": "^4.2.0",
     "jspdf-autotable": "^5.0.7",
     "lucide-react": "^0.562.0",
-    "next": "15.1.6",
+    "next": "16.5.1",
     "postcss": "^8.4.31",
     "qrcode": "^1.5.4",
     "react": "^19.2.0",
